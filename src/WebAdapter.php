@@ -5,256 +5,432 @@ declare(strict_types=1);
 namespace hulang\web;
 
 use League\Flysystem\Config;
+use League\Flysystem\DirectoryAttributes;
 use League\Flysystem\FileAttributes;
 use League\Flysystem\FilesystemAdapter;
 use League\Flysystem\PathPrefixer;
+use League\Flysystem\UnableToCheckExistence;
+use League\Flysystem\UnableToCopyFile;
+use League\Flysystem\UnableToDeleteDirectory;
+use League\Flysystem\UnableToDeleteFile;
+use League\Flysystem\UnableToListContents;
+use League\Flysystem\UnableToMoveFile;
+use League\Flysystem\UnableToReadFile;
+use League\Flysystem\UnableToRetrieveMetadata;
+use League\Flysystem\UnableToSetVisibility;
+use League\Flysystem\UnableToWriteFile;
+use League\Flysystem\Visibility;
+use Throwable;
 use yzh52521\EasyHttp\Http;
 
+/**
+ * Web 驱动适配器（HTTP 图床语义）
+ *
+ * 能力分三层：
+ * 1. 上传：POST domain，请求体 {ops, path, content}（与原有协议兼容），校验响应；
+ * 2. 直链读取：GET/HEAD url + path，从状态码与响应头取文件信息，无需服务端改动；
+ * 3. 操作类：POST domain，请求体 {ops, action, path, ...}，
+ *    action 支持 delete / list / move / copy，响应需为 JSON {code:0,msg,data}；
+ *    服务端未支持（code!=0 或非约定 JSON）时抛出 Flysystem 标准 UnableTo* 异常，绝不假装成功。
+ */
 class WebAdapter implements FilesystemAdapter
 {
-    /**
-     * @var mixed|string
-     */
-    protected $secret_id;
-
-    /**
-     * @var mixed|string
-     */
-    protected $secret_key;
-
-    /**
-     * @var mixed|string
-     */
-    protected $bucket;
-
-    /**
-     * @var mixed|string
-     */
-    protected $domain;
-
-    /**
-     * @var mixed|string
-     */
-    protected $url;
-
-    /**
-     * @var mixed|array
-     */
-    protected $ops = [];
-
     private PathPrefixer $prefixer;
 
     /**
-     * @param array $config
+     * 完整配置，随请求以 ops 字段发给服务端（保持原有协议不变）
+     *
+     * @var array
      */
-    public function __construct(array $config = [])
+    private array $ops;
+
+    /**
+     * 上传/操作接口地址（配置项 domain）
+     */
+    private string $domain;
+
+    /**
+     * 公开访问直链根地址（配置项 url）
+     */
+    private string $url;
+
+    public function __construct(array $config)
     {
-        $this->secret_id = $config['secret_id'];
-        $this->secret_key = $config['secret_key'];
-        $this->bucket = $config['bucket'];
-        $this->domain = $config['domain'];
-        $this->url = $config['url'];
-        $this->ops = $config;
+        $this->ops      = $config;
+        $this->domain   = rtrim((string) ($config['domain'] ?? ''), '/');
+        $this->url      = rtrim((string) ($config['url'] ?? ''), '/');
         $this->prefixer = new PathPrefixer('');
     }
 
-    /**
-     * 上传文件到指定路径
-     * 
-     * 该方法负责将提供的文件内容上传到指定的路径
-     * 它不返回任何值,但确保文件上传符合给定的配置要求
-     * 
-     * @param string $path 文件将被上传到的路径
-     * @param mixed $contents 要上传的文件的内容,它可以是字符串形式的数据或其他类型的文件内容
-     * @param Config $config 配置对象,用于控制上传过程的行为,$config的具体结构和要求未在文档中提供
-     * 
-     * @return void 该方法不返回任何值,但会根据提供的配置执行文件上传操作
-     */
-    public function upload(string $path, $contents, Config $config): void
+    public function fileExists(string $path): bool
     {
-        $url = $this->domain;
-        $data = [];
-        $data['ops'] = $this->ops;
-        $data['path'] = $path;
-        $data['content'] = $contents;
-        $response = Http::post($url, $data);
-        $response->body();
+        $path = $this->prefixer->prefixPath($path);
+
+        try {
+            $response = $this->headRequest($path);
+        } catch (Throwable $e) {
+            throw UnableToCheckExistence::forLocation($path, $e);
+        }
+
+        $status = $response->status();
+
+        if ($status >= 200 && $status < 300) {
+            return true;
+        }
+
+        if ($status === 404 || $status === 410) {
+            return false;
+        }
+
+        throw UnableToCheckExistence::forLocation(
+            $path,
+            new \RuntimeException("意外的 HTTP 状态码 {$status}")
+        );
     }
 
-    /**
-     * 将给定的内容写入到指定的文件中,并应用配置设置
-     * 
-     * 该方法用于将提供的内容字符串写入到文件系统中的一个文件中
-     * 它接受一个文件路径,要写入的内容,以及配置对象作为参数
-     * 该方法不返回任何内容,但可能引发异常,如果写入过程中出现问题
-     * 
-     * @param string $path 要写入的文件的路径
-     * @param string $contents 要写入文件的内容
-     * @param Config $config 配置对象,包含写入操作的配置
-     * @return void
-     */
-    public function write(string $path, string $contents, Config $config): void {}
+    public function directoryExists(string $path): bool
+    {
+        // HTTP 图床没有真实目录概念，目录存在性恒为 false（与对象存储语义一致）
+        return false;
+    }
 
-    /**
-     * 将内容写入到指定的流中
-     * 
-     * 本函数负责将给定的内容写入到指定路径的文件中
-     * 使用此方法可以实现文件内容的替换或追加写入
-     * 
-     * @param string $path 要写入的文件路径
-     * @param mixed $contents 要写入的文件内容
-     * @param Config $config 配置对象,用于控制写入模式(如追加、覆盖等)
-     * 
-     * @return void 该方法没有返回值
-     */
+    public function write(string $path, string $contents, Config $config): void
+    {
+        $this->upload($path, $contents);
+    }
+
     public function writeStream(string $path, $contents, Config $config): void
     {
-        if ($contents) {
-            // 将资源转换成文件流
-            $fileStream = stream_get_contents($contents);
-            // 关闭资源
-            fclose($contents);
-            $key = $this->prefixer->prefixPath($path);
-            $this->upload($key, $fileStream, $config);
+        // 流归调用方关闭（Flysystem 契约），这里只读取
+        if (ftell($contents) !== 0 && stream_get_meta_data($contents)['seekable']) {
+            rewind($contents);
+        }
+
+        $this->upload($path, (string) stream_get_contents($contents));
+    }
+
+    public function read(string $path): string
+    {
+        $path = $this->prefixer->prefixPath($path);
+
+        try {
+            $response = Http::get($this->remoteUrl($path));
+        } catch (Throwable $e) {
+            throw UnableToReadFile::fromLocation($path, $e->getMessage());
+        }
+
+        if (!$response->successful()) {
+            throw UnableToReadFile::fromLocation($path, 'HTTP ' . $response->status());
+        }
+
+        return $response->body();
+    }
+
+    public function readStream(string $path)
+    {
+        $contents = $this->read($path);
+
+        $stream = fopen('php://temp', 'r+');
+        if ($stream === false) {
+            throw UnableToReadFile::fromLocation($path, '无法打开内存流');
+        }
+
+        fwrite($stream, $contents);
+        rewind($stream);
+
+        return $stream;
+    }
+
+    public function delete(string $path): void
+    {
+        $path = $this->prefixer->prefixPath($path);
+
+        try {
+            $this->callAction('delete', ['path' => $path]);
+        } catch (Throwable $e) {
+            throw UnableToDeleteFile::atLocation($path, $e->getMessage());
         }
     }
 
-    /**
-     * @return mixed|bool
-     */
-    public function fileExists(string $path): bool
+    public function deleteDirectory(string $path): void
     {
-        return false;
+        $path = $this->prefixer->prefixPath($path);
+
+        try {
+            $this->callAction('delete', ['path' => $path, 'directory' => 1]);
+        } catch (Throwable $e) {
+            throw UnableToDeleteDirectory::atLocation($path, $e->getMessage());
+        }
     }
 
-    /**
-     * @return mixed|bool
-     */
-    public function directoryExists(string $path): bool
+    public function createDirectory(string $path, Config $config): void
     {
-        return false;
+        // 图床无目录语义，幂等成功（与对象存储适配器一致）
     }
 
-    /**
-     * @return mixed|string
-     */
-    public function read(string $path): string
+    public function setVisibility(string $path, string $visibility): void
     {
-        $body = '';
+        if ($visibility === Visibility::PUBLIC) {
+            return;
+        }
 
-        return $body;
-    }
-
-    /**
-     * @return mixed|resource
-     */
-    public function readStream(string $path)
-    {
-        $body = '';
-
-        return $body;
+        throw UnableToSetVisibility::atLocation(
+            $this->prefixer->prefixPath($path),
+            'Web 驱动仅支持 public 可见性'
+        );
     }
 
     public function visibility(string $path): FileAttributes
     {
-        return new FileAttributes($path, null, '');
+        // 图床文件恒为公开
+        return new FileAttributes($this->prefixer->prefixPath($path), null, Visibility::PUBLIC);
     }
 
     public function mimeType(string $path): FileAttributes
     {
-        return new FileAttributes($path, null, '');
+        $path = $this->prefixer->prefixPath($path);
+
+        try {
+            $response = $this->headRequest($path);
+        } catch (Throwable $e) {
+            throw UnableToRetrieveMetadata::mimeType($path, $e->getMessage());
+        }
+
+        if (!$response->successful()) {
+            throw UnableToRetrieveMetadata::mimeType($path, 'HTTP ' . $response->status());
+        }
+
+        $mime = $response->header('Content-Type');
+
+        if ($mime === '') {
+            throw UnableToRetrieveMetadata::mimeType($path, '响应头缺少 Content-Type');
+        }
+
+        // 去掉 charset 等参数
+        $mime = trim(explode(';', $mime)[0]);
+
+        return new FileAttributes($path, null, null, null, $mime);
     }
 
     public function lastModified(string $path): FileAttributes
     {
-        return new FileAttributes($path, null, '');
+        $path = $this->prefixer->prefixPath($path);
+
+        try {
+            $response = $this->headRequest($path);
+        } catch (Throwable $e) {
+            throw UnableToRetrieveMetadata::lastModified($path, $e->getMessage());
+        }
+
+        if (!$response->successful()) {
+            throw UnableToRetrieveMetadata::lastModified($path, 'HTTP ' . $response->status());
+        }
+
+        $lastModified = $response->header('Last-Modified');
+        $timestamp = $lastModified !== '' ? strtotime($lastModified) : false;
+
+        if ($timestamp === false) {
+            throw UnableToRetrieveMetadata::lastModified($path, '响应头缺少或无法解析 Last-Modified');
+        }
+
+        return new FileAttributes($path, null, null, $timestamp);
     }
 
     public function fileSize(string $path): FileAttributes
     {
-        return new FileAttributes($path, null, '');
+        $path = $this->prefixer->prefixPath($path);
+
+        try {
+            $response = $this->headRequest($path);
+        } catch (Throwable $e) {
+            throw UnableToRetrieveMetadata::fileSize($path, $e->getMessage());
+        }
+
+        if (!$response->successful()) {
+            throw UnableToRetrieveMetadata::fileSize($path, 'HTTP ' . $response->status());
+        }
+
+        $length = $response->header('Content-Length');
+
+        if ($length === '' || !is_numeric($length)) {
+            throw UnableToRetrieveMetadata::fileSize($path, '响应头缺少 Content-Length');
+        }
+
+        return new FileAttributes($path, (int) $length);
     }
 
     public function listContents(string $path, bool $deep): iterable
     {
-        return [];
+        $path = $this->prefixer->prefixPath($path);
+
+        try {
+            $items = $this->callAction('list', ['path' => $path, 'deep' => $deep ? 1 : 0]);
+        } catch (Throwable $e) {
+            throw UnableToListContents::atLocation($path, $deep, $e);
+        }
+
+        if (!is_array($items)) {
+            throw UnableToListContents::atLocation(
+                $path,
+                $deep,
+                new \RuntimeException('响应 data 不是列表')
+            );
+        }
+
+        foreach ($items as $item) {
+            if (!is_array($item) || !isset($item['path'])) {
+                continue;
+            }
+
+            $itemPath = (string) $item['path'];
+            $type = (string) ($item['type'] ?? 'file');
+
+            if ($type === 'dir' || $type === 'directory') {
+                yield new DirectoryAttributes(
+                    $itemPath,
+                    $item['visibility'] ?? null,
+                    isset($item['lastModified']) ? (int) $item['lastModified'] : null
+                );
+
+                continue;
+            }
+
+            yield new FileAttributes(
+                $itemPath,
+                isset($item['size']) ? (int) $item['size'] : null,
+                $item['visibility'] ?? Visibility::PUBLIC,
+                isset($item['lastModified']) ? (int) $item['lastModified'] : null,
+                $item['mimeType'] ?? null
+            );
+        }
+    }
+
+    public function move(string $source, string $destination, Config $config): void
+    {
+        $source = $this->prefixer->prefixPath($source);
+        $destination = $this->prefixer->prefixPath($destination);
+
+        try {
+            $this->callAction('move', ['path' => $source, 'target' => $destination]);
+        } catch (Throwable $e) {
+            throw UnableToMoveFile::because($e->getMessage(), $source, $destination);
+        }
+    }
+
+    public function copy(string $source, string $destination, Config $config): void
+    {
+        $source = $this->prefixer->prefixPath($source);
+        $destination = $this->prefixer->prefixPath($destination);
+
+        try {
+            $this->callAction('copy', ['path' => $source, 'target' => $destination]);
+        } catch (Throwable $e) {
+            throw UnableToCopyFile::because($e->getMessage(), $source, $destination);
+        }
     }
 
     /**
-     * 删除指定路径的资源
-     * 
-     * 此方法用于删除存储在特定路径的资源它不返回任何内容,仅执行删除操作
-     * 
-     * @param string $path 要删除的资源的路径这是要删除的具体位置,必须作为字符串提供
-     * 
-     * @return void 此方法不返回任何内容
+     * 上传文件到接口（POST {ops, path, content}），并校验响应
+     *
+     * @throws UnableToWriteFile
      */
-    public function delete(string $path): void {}
+    public function upload(string $path, string $contents): void
+    {
+        if ($this->domain === '') {
+            throw UnableToWriteFile::atLocation($path, '未配置上传接口 domain');
+        }
+
+        $data = [
+            'ops'     => $this->ops,
+            'path'    => $path,
+            'content' => $contents,
+        ];
+
+        try {
+            $response = Http::post($this->domain, $data);
+        } catch (Throwable $e) {
+            throw UnableToWriteFile::atLocation($path, $e->getMessage());
+        }
+
+        if (!$response->successful()) {
+            $snippet = substr($response->body(), 0, 200);
+            throw UnableToWriteFile::atLocation($path, 'HTTP ' . $response->status() . ' ' . $snippet);
+        }
+
+        // 兼容约定响应 {code:0,msg,data}：code!=0 视为业务失败；
+        // 服务端若返回非约定 JSON（如 HTML），按 HTTP 2xx 视为成功，保持向后兼容
+        $body = $response->array();
+
+        if (is_array($body) && array_key_exists('code', $body) && (int) $body['code'] !== 0) {
+            $message = (string) ($body['msg'] ?? 'unknown error');
+            throw UnableToWriteFile::atLocation($path, $message);
+        }
+    }
 
     /**
-     * 删除指定路径的目录
-     * 
-     * 该方法用于删除文件系统中的一个目录,包括该目录下的所有文件和子目录
-     * 如果目录不存在,该方法不会执行任何操作,也不会抛出异常
-     * 
-     * @param string $path 目录的路径,必须是一个字符串
-     * 
-     * @return void 该方法没有返回值,它执行操作但不返回任何数据
+     * 调用操作类接口（POST {ops, action, ...}），返回响应中的 data
+     *
+     * 服务端必须支持 action 协议；未支持时抛出异常（由调用方包装成 UnableTo*）
+     *
+     * @throws \RuntimeException
      */
-    public function deleteDirectory(string $path): void {}
+    private function callAction(string $action, array $params): mixed
+    {
+        if ($this->domain === '') {
+            throw new \RuntimeException('未配置操作接口 domain');
+        }
+
+        $data = array_merge(['ops' => $this->ops, 'action' => $action], $params);
+
+        $response = Http::post($this->domain, $data);
+
+        if (!$response->successful()) {
+            throw new \RuntimeException('HTTP ' . $response->status());
+        }
+
+        $body = $response->array();
+
+        if (!is_array($body) || !array_key_exists('code', $body)) {
+            $snippet = substr($response->body(), 0, 200);
+            throw new \RuntimeException('服务端未支持 action 协议或响应格式不符：' . $snippet);
+        }
+
+        if ((int) $body['code'] !== 0) {
+            throw new \RuntimeException((string) ($body['msg'] ?? 'unknown error'));
+        }
+
+        return $body['data'] ?? [];
+    }
 
     /**
-     * 创建目录
+     * 访问直链（url + path）
      *
-     * 本函数尝试在指定位置创建一个新目录.它根据配置对象中提供的设置来执行创建操作
-     * 如果目录已经存在,或者由于权限问题无法创建新目录,则不会进行任何操作
-     *
-     * @param string $path 要创建的目录的路径.这可以是绝对路径或相对路径
-     * @param Config $config 包含用于目录创建的配置信息的对象.这可能包括权限设置等
-     * 
-     * @return void 本函数没有返回值,它只是在指定路径上创建一个目录
+     * @throws \RuntimeException 未配置 url
      */
-    public function createDirectory(string $path, Config $config): void {}
+    private function remoteUrl(string $path): string
+    {
+        if ($this->url === '') {
+            throw new \RuntimeException('未配置访问直链 url，无法读取文件');
+        }
+
+        return $this->url . '/' . ltrim($path, '/');
+    }
 
     /**
-     * 设置文件或目录的可见性
+     * HEAD 请求直链；部分静态服务器不支持 HEAD 时回退 GET
      *
-     * 此方法用于根据指定的路径修改文件或目录的可见性属性可见性属性决定了文件或目录是否对所有用户可见
-     * 或者仅对特定用户或用户组可见这在文件共享和权限管理中非常重要
-     *
-     * @param string $path 文件或目录的路径这是要修改可见性的目标位置路径可以是相对路径或绝对路径
-     * @param string $visibility 可见性属性值这可以是“public”(公开)、“private”(私有)或其他预定义的可见性属性
-     *                           例如,“hidden”(隐藏)此参数决定了目标文件或目录的可见性级别
-     *
-     * @return void 该方法不返回任何值它主要用于修改文件或目录的可见性属性
+     * @throws Throwable
      */
-    public function setVisibility(string $path, string $visibility): void {}
+    private function headRequest(string $path): \yzh52521\EasyHttp\Response
+    {
+        $url = $this->remoteUrl($path);
 
-    /**
-     * 将文件从源路径移动到目标路径
-     *
-     * 此方法用于文件系统操作,具体而言是将一个文件从源路径移动到目标路径
-     * 它接受三个参数：源文件的绝对路径,目标文件的绝对路径,以及配置对象
-     * 配置对象可能包含了操作过程中需要遵循的规则或选项,例如文件覆盖策略等
-     * 该方法不返回任何值,但可能抛出异常,例如目标路径已存在且不允许覆盖时
-     *
-     * @param string $source 源文件的绝对路径
-     * @param string $destination 目标文件的绝对路径
-     * @param Config $config 操作配置对象,可能包含操作规则或选项
-     * @throws Exception 当移动操作失败时可能抛出异常
-     */
-    public function move(string $source, string $destination, Config $config): void {}
+        $response = Http::head($url);
 
-    /**
-     * 复制文件或目录
-     * 
-     * 该方法用于将指定的文件或目录从一个位置复制到另一个位置,可以根据配置对象提供的信息执行特定的复制操作
-     * 
-     * @param string $source 当前要复制的文件或目录的路径这是复制操作的源点
-     * @param string $destination 复制后的新位置路径这是复制操作的目标位置
-     * @param Config $config 包含复制操作所需配置信息的对象这些配置可能影响复制操作的行为,例如是否覆盖现有文件等
-     * 
-     * @return void 该方法不返回任何值,它主要关注于执行复制操作
-     */
-    public function copy(string $source, string $destination, Config $config): void {}
+        if (in_array($response->status(), [405, 501], true)) {
+            $response = Http::get($url);
+        }
+
+        return $response;
+    }
 }
