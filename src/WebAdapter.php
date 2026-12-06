@@ -35,6 +35,12 @@ use yzh52521\EasyHttp\Http;
  */
 class WebAdapter implements FilesystemAdapter
 {
+    /**
+     * 路径前缀处理器
+     *
+     * 本适配器的路径前缀为空字符串（即原样使用调用方传入的路径），
+     * 引入 PathPrefixer 是为了与 Flysystem 其他适配器保持一致的路径归一化行为。
+     */
     private PathPrefixer $prefixer;
 
     /**
@@ -54,6 +60,22 @@ class WebAdapter implements FilesystemAdapter
      */
     private string $url;
 
+    /**
+     * 构造适配器
+     *
+     * 配置项说明：
+     * - domain      上传/操作接口地址（POST {ops, path, content} 与 {ops, action, ...}）
+     * - url         公开访问直链根地址（read / fileExists / 元数据等读取类操作依赖它）
+     * - secret_id   密钥ID（随 ops 一起发给服务端鉴权）
+     * - secret_key  密钥KEY（同上）
+     * - bucket      储存桶名称（同上）
+     * 其余自定义键也会随 ops 原样透传，服务端可自行扩展。
+     *
+     * domain / url 末尾斜杠会被去掉，拼接时统一补 "/";缺失的键按空字符串兜底，
+     * 避免旧配置漏键时抛出 undefined array key 错误。
+     *
+     * @param array $config 磁盘配置
+     */
     public function __construct(array $config)
     {
         $this->ops      = $config;
@@ -62,6 +84,17 @@ class WebAdapter implements FilesystemAdapter
         $this->prefixer = new PathPrefixer('');
     }
 
+    /**
+     * 判断文件是否存在
+     *
+     * 实现方式：HEAD 请求直链 url + path（不支持 HEAD 的服务器自动回退 GET）：
+     * - 2xx          → 存在
+     * - 404 / 410    → 不存在
+     * - 其他状态码   → 无法判定，抛异常（宁可报错也不给出错误结论）
+     * - 网络异常/未配置 url → 抛异常
+     *
+     * @throws UnableToCheckExistence 无法判定时
+     */
     public function fileExists(string $path): bool
     {
         $path = $this->prefixer->prefixPath($path);
@@ -88,17 +121,47 @@ class WebAdapter implements FilesystemAdapter
         );
     }
 
+    /**
+     * 判断目录是否存在
+     *
+     * HTTP 图床没有真实目录概念（存储是平面的对象列表），
+     * 故恒为 false，与对象存储类适配器语义一致。
+     */
     public function directoryExists(string $path): bool
     {
         // HTTP 图床没有真实目录概念，目录存在性恒为 false（与对象存储语义一致）
         return false;
     }
 
+    /**
+     * 写入字符串内容（覆盖写）
+     *
+     * 走上传接口 POST {ops, path, content}，响应校验见 upload()。
+     *
+     * @param string $path     目标路径
+     * @param string $contents 文件内容
+     * @param Config $config   Flysystem 配置（本驱动未使用）
+     *
+     * @throws UnableToWriteFile 未配置 domain / HTTP 非 2xx / 业务 code!=0
+     */
     public function write(string $path, string $contents, Config $config): void
     {
         $this->upload($path, $contents);
     }
 
+    /**
+     * 从流写入文件内容（覆盖写）
+     *
+     * 按 Flysystem 契约：
+     * - 调用方负责关闭流，本方法只读取不 fclose；
+     * - 若流可定位且不在头部，先 rewind 再读取，保证读到完整内容。
+     *
+     * @param string   $path     目标路径
+     * @param resource $contents 流资源
+     * @param Config   $config   Flysystem 配置（本驱动未使用）
+     *
+     * @throws UnableToWriteFile 同 write()
+     */
     public function writeStream(string $path, $contents, Config $config): void
     {
         // 流归调用方关闭（Flysystem 契约），这里只读取
@@ -109,6 +172,14 @@ class WebAdapter implements FilesystemAdapter
         $this->upload($path, (string) stream_get_contents($contents));
     }
 
+    /**
+     * 读取文件内容（走公开直链）
+     *
+     * GET url + path，要求服务端/CDN 返回 2xx 与文件内容。
+     * 不依赖服务端接口，前提是文件可通过直链公开访问。
+     *
+     * @throws UnableToReadFile 未配置 url / 网络异常 / HTTP 非 2xx
+     */
     public function read(string $path): string
     {
         $path = $this->prefixer->prefixPath($path);
@@ -126,6 +197,17 @@ class WebAdapter implements FilesystemAdapter
         return $response->body();
     }
 
+    /**
+     * 以流的形式读取文件内容
+     *
+     * 实际先用 read() 取到完整内容，再写入 php://temp 内存流返回，
+     * 保证返回值是真正的 stream 资源（Flysystem 契约要求），
+     * 调用方用完负责 fclose。
+     *
+     * @return resource
+     *
+     * @throws UnableToReadFile 同 read()，或内存流创建失败
+     */
     public function readStream(string $path)
     {
         $contents = $this->read($path);
@@ -141,6 +223,14 @@ class WebAdapter implements FilesystemAdapter
         return $stream;
     }
 
+    /**
+     * 删除单个文件（走 action 协议）
+     *
+     * POST {ops, action: delete, path}；服务端必须支持 action 协议，
+     * 未支持或删除失败时抛异常，绝不假装成功。
+     *
+     * @throws UnableToDeleteFile
+     */
     public function delete(string $path): void
     {
         $path = $this->prefixer->prefixPath($path);
@@ -152,6 +242,14 @@ class WebAdapter implements FilesystemAdapter
         }
     }
 
+    /**
+     * 删除目录（走 action 协议）
+     *
+     * POST {ops, action: delete, path, directory: 1}，
+     * 由服务端递归删除该前缀下的内容；服务端未支持时抛异常。
+     *
+     * @throws UnableToDeleteDirectory
+     */
     public function deleteDirectory(string $path): void
     {
         $path = $this->prefixer->prefixPath($path);
@@ -163,11 +261,25 @@ class WebAdapter implements FilesystemAdapter
         }
     }
 
+    /**
+     * 创建目录（幂等空操作）
+     *
+     * 图床是平面存储，没有真实目录语义，目录会随文件写入自然"出现"，
+     * 故直接成功返回（与对象存储适配器的 mkdir 行为一致）。
+     */
     public function createDirectory(string $path, Config $config): void
     {
         // 图床无目录语义，幂等成功（与对象存储适配器一致）
     }
 
+    /**
+     * 设置文件可见性
+     *
+     * 图床文件恒为公开：设置 public 视为幂等成功；
+     * 设置 private 无对应服务能力，抛异常而不是静默忽略。
+     *
+     * @throws UnableToSetVisibility 请求非 public 可见性时
+     */
     public function setVisibility(string $path, string $visibility): void
     {
         if ($visibility === Visibility::PUBLIC) {
@@ -180,12 +292,24 @@ class WebAdapter implements FilesystemAdapter
         );
     }
 
+    /**
+     * 读取文件可见性
+     *
+     * 图床语义下所有文件均公开，恒返回 visibility = public。
+     */
     public function visibility(string $path): FileAttributes
     {
         // 图床文件恒为公开
         return new FileAttributes($this->prefixer->prefixPath($path), null, Visibility::PUBLIC);
     }
 
+    /**
+     * 读取文件 MIME 类型（走直链 HEAD）
+     *
+     * 取响应头 Content-Type 并去掉 ";charset=..." 等参数。
+     *
+     * @throws UnableToRetrieveMetadata 未配置 url / HTTP 非 2xx / 响应头缺失
+     */
     public function mimeType(string $path): FileAttributes
     {
         $path = $this->prefixer->prefixPath($path);
@@ -212,6 +336,13 @@ class WebAdapter implements FilesystemAdapter
         return new FileAttributes($path, null, null, null, $mime);
     }
 
+    /**
+     * 读取文件最后修改时间（走直链 HEAD）
+     *
+     * 解析响应头 Last-Modified 为 Unix 时间戳。
+     *
+     * @throws UnableToRetrieveMetadata 未配置 url / HTTP 非 2xx / 响应头缺失或无法解析
+     */
     public function lastModified(string $path): FileAttributes
     {
         $path = $this->prefixer->prefixPath($path);
@@ -236,6 +367,13 @@ class WebAdapter implements FilesystemAdapter
         return new FileAttributes($path, null, null, $timestamp);
     }
 
+    /**
+     * 读取文件大小/字节数（走直链 HEAD）
+     *
+     * 取响应头 Content-Length。
+     *
+     * @throws UnableToRetrieveMetadata 未配置 url / HTTP 非 2xx / 响应头缺失
+     */
     public function fileSize(string $path): FileAttributes
     {
         $path = $this->prefixer->prefixPath($path);
@@ -259,6 +397,20 @@ class WebAdapter implements FilesystemAdapter
         return new FileAttributes($path, (int) $length);
     }
 
+    /**
+     * 列出目录内容（走 action 协议，生成器）
+     *
+     * POST {ops, action: list, path, deep}，服务端在 data 中返回条目数组：
+     * [{path, type: file|dir, size, lastModified, mimeType, visibility}, ...]
+     *
+     * - 服务端未支持 action 协议 / data 不是数组 → 抛异常（而不是返回空列表）；
+     * - 缺少 path 的畸形条目会被跳过；
+     * - 目录条目转 DirectoryAttributes，文件条目转 FileAttributes。
+     *
+     * @return iterable<\League\Flysystem\StorageAttributes>
+     *
+     * @throws UnableToListContents
+     */
     public function listContents(string $path, bool $deep): iterable
     {
         $path = $this->prefixer->prefixPath($path);
@@ -305,6 +457,13 @@ class WebAdapter implements FilesystemAdapter
         }
     }
 
+    /**
+     * 移动/重命名文件（走 action 协议）
+     *
+     * POST {ops, action: move, path, target}；服务端未支持或失败时抛异常。
+     *
+     * @throws UnableToMoveFile
+     */
     public function move(string $source, string $destination, Config $config): void
     {
         $source = $this->prefixer->prefixPath($source);
@@ -317,6 +476,13 @@ class WebAdapter implements FilesystemAdapter
         }
     }
 
+    /**
+     * 复制文件（走 action 协议）
+     *
+     * POST {ops, action: copy, path, target}；服务端未支持或失败时抛异常。
+     *
+     * @throws UnableToCopyFile
+     */
     public function copy(string $source, string $destination, Config $config): void
     {
         $source = $this->prefixer->prefixPath($source);
